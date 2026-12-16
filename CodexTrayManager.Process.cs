@@ -1,6 +1,7 @@
 using System;
 using System.ComponentModel;
 using System.Collections.Generic;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
@@ -25,27 +26,41 @@ namespace CodexTrayManager {
         static extern IntPtr CommandLineToArgvW(string commandLine, out int count);
         [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr pointer);
         public static string ProfilePath(string commandLine) {
-            if (String.IsNullOrWhiteSpace(commandLine)) return null;
+            return TryGetProfilePath(commandLine, out string profile) ? profile : null;
+        }
+
+        // A readable command without a profile may be an Electron helper. A
+        // malformed or conflicting profile must never look like such a helper.
+        public static bool TryGetProfilePath(string commandLine, out string profile) {
+            profile = null;
+            if (String.IsNullOrWhiteSpace(commandLine)) return false;
             int count;
             IntPtr argv = CommandLineToArgvW(commandLine, out count);
             if (argv == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
-            string profile = null;
+            string unique = null;
             try {
                 for (int i = 1; i < count; i++) {
                     string argument = Marshal.PtrToStringUni(Marshal.ReadIntPtr(argv, i * IntPtr.Size));
-                    string value = null;
+                    if (argument == "--") break;
+                    string value;
                     const string direct = "--user-data-dir=";
                     const string monitor = "--monitor-self-argument=--user-data-dir=";
                     if (argument.StartsWith(direct, StringComparison.OrdinalIgnoreCase)) value = argument.Substring(direct.Length);
                     else if (argument.StartsWith(monitor, StringComparison.OrdinalIgnoreCase)) value = argument.Substring(monitor.Length);
-                    else if (argument.Equals("--user-data-dir", StringComparison.OrdinalIgnoreCase) && i + 1 < count)
-                        value = Marshal.PtrToStringUni(Marshal.ReadIntPtr(argv, ++i * IntPtr.Size));
-                    if (String.IsNullOrWhiteSpace(value)) continue;
-                    value = value.Replace('/', '\\').TrimEnd('\\');
-                    if (profile != null && !profile.Equals(value, StringComparison.OrdinalIgnoreCase)) return null;
-                    profile = value;
+                    else if (argument.Equals("--user-data-dir", StringComparison.OrdinalIgnoreCase)) {
+                        if (++i >= count) return false;
+                        value = Marshal.PtrToStringUni(Marshal.ReadIntPtr(argv, i * IntPtr.Size));
+                    } else continue;
+                    if (String.IsNullOrWhiteSpace(value) || !Path.IsPathFullyQualified(value)) return false;
+                    try { value = Path.GetFullPath(value).TrimEnd('\\'); }
+                    catch (Exception e) when (e is ArgumentException || e is NotSupportedException || e is IOException) {
+                        return false;
+                    }
+                    if (unique != null && !unique.Equals(value, StringComparison.OrdinalIgnoreCase)) return false;
+                    unique = value;
                 }
-                return profile;
+                profile = unique;
+                return true;
             } finally { LocalFree(argv); }
         }
         [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]

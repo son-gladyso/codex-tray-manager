@@ -41,7 +41,36 @@ foreach ($case in $invalidSettings) {
     catch { $reason = $_.Exception.Message }
     Assert-True ($reason -match $case[0]) "Reject invalid configuration with field-specific message ($($case[0]))"
 }
+# A partially edited object must not silently replace a prior value at any level.
+$duplicateFields = @(
+    @('PollIdleSeconds', ($sample -replace '"PollIdleSeconds"\s*:', '"PollIdleSeconds": 12, "PollIdleSeconds":')),
+    @('Number', ($sample -replace '"Number"\s*:\s*4\b', '"\u004eumber": 8, "Number": 4')),
+    @('UserDataPath', ($sample -replace '"UserDataPath"\s*:', '"UserDataPath": "D:/other", "UserDataPath":'))
+)
+foreach ($case in $duplicateFields) {
+    $reason = ''
+    try { [void](& $module { param($Json) ConvertFrom-CodexManagerSettings $Json } $case[1]) }
+    catch { $reason = $_.Exception.Message }
+    Assert-True ($reason -match '重复' -and $reason -match $case[0]) "Reject duplicate JSON field before indexing ($($case[0]))"
+}
 Assert-True (& $module { $null -eq $script:Settings -and $script:Definitions.Count -eq 0 }) 'Validation never changes live settings'
+$recovery = & $module {
+    param($Json)
+    $script:FixtureJson = $Json
+    function script:Test-Path { param($LiteralPath) $true }
+    function script:Get-Content { param($LiteralPath,[switch]$Raw,$ErrorAction) $script:FixtureJson }
+    $script:FixtureJson = $Json.Substring(0, [int]($Json.Length / 2))
+    $rejected = $false
+    try { [void](Get-CodexManagerSettings) } catch { $rejected = $true }
+    $uncached = $null -eq $script:Settings -and $script:Definitions.Count -eq 0
+    $script:FixtureJson = $Json
+    $restored = Get-CodexManagerSettings
+    [pscustomobject]@{ Rejected=$rejected; Uncached=$uncached; Count=$restored.Instances.Count; Indexed=$script:Definitions.Count }
+} $sample
+Assert-True ($recovery.Rejected -and $recovery.Uncached) 'A truncated settings read leaves no partial cache or instance index'
+Assert-True ($recovery.Count -eq 3 -and $recovery.Indexed -eq 3) 'A corrected settings file can be read immediately after a failed read'
+Import-Module $modulePath -Force
+$module = Get-Module CodexTrayManager.Core
 
 function New-Fixture([int]$Id, [int]$Parent, [string]$Name, [string]$Command, [int]$Second = 1, [string]$Path = '') {
     if (-not $Path) { $Path = if ($Name -eq 'ChatGPT.exe') { 'D:\test-app\ChatGPT.exe' } else { "D:\test-core\$Name" } }
@@ -79,6 +108,34 @@ $quoted = New-Fixture 109 1 'ChatGPT.exe' 'ChatGPT.exe "--user-data-dir=D:\codex
 $embeddedQuoted = New-Fixture 110 1 'ChatGPT.exe' 'ChatGPT.exe --title="example --user-data-dir=D:\codex4\codex-desktop-userdata"'
 $plan = New-CodexTerminationPlan -Processes @($quoted,$embeddedQuoted) -UserDataPath $profile
 Assert-Set $plan.RootProcessIds @(109) 'Windows argument parsing supports quoted flags without matching text inside another argument'
+$foreignProfile = 'D:\codex5\codex-desktop-userdata'
+$foreignApp = New-Fixture 201 100 'ChatGPT.exe' "ChatGPT.exe --user-data-dir=$foreignProfile" 2
+$foreignServer = New-Fixture 202 201 'codex.exe' 'codex.exe app-server' 3
+$foreignTask = New-Fixture 203 202 'pwsh.exe' 'pwsh.exe other-job.ps1' 4
+$foreignTree = @($foreignApp,$foreignServer,$foreignTask)
+$linked = @($app,$renderer) + $foreignTree
+$plan = New-CodexTerminationPlan -Processes $linked -UserDataPath $profile
+Assert-Set $plan.AllProcessIds @(100,101) 'A different explicit profile separates the entire child tree even with the same executable'
+$plan = New-CodexTerminationPlan -Processes $linked -UserDataPath $foreignProfile
+Assert-Set $plan.ApplicationProcesses.ProcessId @(201,202) 'Nested profile retains its own app and server'
+Assert-Set $plan.UnknownProcesses.ProcessId @(203) 'Nested profile retains its own unconfirmed task'
+
+$ambiguous = New-Fixture 205 100 'ChatGPT.exe' "ChatGPT.exe --user-data-dir=$profile --user-data-dir=$foreignProfile" 2
+$unreadable = New-Fixture 206 100 'ChatGPT.exe' '' 2
+$unmarked = New-Fixture 207 100 'ChatGPT.exe' 'ChatGPT.exe --type=renderer' 2
+$plan = New-CodexTerminationPlan -Processes @($app,$ambiguous,$unreadable,$unmarked) -UserDataPath $profile
+Assert-Set $plan.ApplicationProcesses.ProcessId @(100,207) 'Only a verified unmarked renderer can inherit ownership from the parent'
+Assert-Set $plan.UnknownProcesses.ProcessId @(205,206) 'Conflicting and unavailable identity arguments require inspection'
+
+$aliasApp = New-Fixture 208 1 'ChatGPT.exe' 'ChatGPT.exe --user-data-dir="D:/codex4/tmp/../codex-desktop-userdata/"'
+$literal = New-Fixture 209 1 'ChatGPT.exe' "ChatGPT.exe -- --user-data-dir=$profile"
+$plan = New-CodexTerminationPlan -Processes @($aliasApp,$literal) -UserDataPath $profile
+Assert-Set $plan.RootProcessIds @(208) 'Profile paths normalize dot segments and ignore positional text after the option terminator'
+$duplicateAlias = New-Fixture 210 1 'ChatGPT.exe' "ChatGPT.exe --user-data-dir D:/codex4/tmp/../codex-desktop-userdata/ --monitor-self-argument=--user-data-dir=$profile"
+$incomplete = New-Fixture 211 1 'ChatGPT.exe' "ChatGPT.exe --user-data-dir=$profile --user-data-dir"
+$relative = New-Fixture 212 1 'ChatGPT.exe' "ChatGPT.exe --user-data-dir=$profile --user-data-dir=relative"
+$plan = New-CodexTerminationPlan -Processes @($duplicateAlias,$incomplete,$relative) -UserDataPath $profile
+Assert-Set $plan.RootProcessIds @(210) 'Split and monitor arguments must agree after normalization and malformed duplicates cannot identify a root'
 $std = New-Fixture 500 1 'ChatGPT.exe' 'ChatGPT.exe --user-data-dir=D:\codex25\codex-desktop-userdata'
 $ui = New-Fixture 600 1 'ChatGPT.exe' 'ChatGPT.exe --user-data-dir=D:\codex25\ui-canary-state-26.810.7004.0\codex-desktop-userdata'
 $state25 = Get-CodexInstanceStates -Numbers @(25) -Processes @($std,$ui)
@@ -124,6 +181,27 @@ function Set-SimulatedRuntime($Snapshots, [int[]]$Denied = @()) {
     } $Snapshots $Denied
     return $module
 }
+foreach ($emergency in @($false,$true)) {
+    $snapshots = [Collections.Generic.List[object]]::new()
+    $snapshots.Add($linked); $snapshots.Add($linked); $snapshots.Add($foreignTree)
+    $module = Set-SimulatedRuntime $snapshots
+    $result = Stop-CodexInstance 4 -GraceSeconds 0 -IncludeUnconfirmedTasks:$emergency
+    Assert-True ($result.Stopped -and $result.Found -eq 2) "Close sees only the requested profile (emergency=$emergency)"
+    Assert-Set (& $module { $script:Killed }) @(100,101) "Close never targets a nested instance or its tasks (emergency=$emergency)"
+}
+# The first snapshot cannot identify one child. Its command metadata arrives
+# after the initial close request and establishes a different profile.
+$unresolved = $foreignApp.PSObject.Copy(); $unresolved.CommandLine = $null
+$initialTree = @($app,$renderer,$unresolved,$foreignServer,$foreignTask)
+$firstPlan = New-CodexTerminationPlan -Processes $initialTree -UserDataPath $profile
+$resolvedPlan = New-CodexTerminationPlan -Processes $linked -UserDataPath $profile -Remembered $firstPlan.Records
+Assert-Set $resolvedPlan.AllProcessIds @(100,101) 'Recovered profile metadata supersedes the remembered subtree'
+$snapshots = [Collections.Generic.List[object]]::new()
+$snapshots.Add($initialTree); $snapshots.Add($linked); $snapshots.Add($foreignTree)
+$module = Set-SimulatedRuntime $snapshots
+$result = Stop-CodexInstance 4 -GraceSeconds 0 -IncludeUnconfirmedTasks
+Assert-Set (& $module { $script:Killed }) @(100,101) 'A later profile boundary removes old targets before any forced close'
+Assert-True ($result.Stopped -and $result.Forced -eq 2) 'A resolved foreign subtree is excluded from the final close result'
 $snapshots = [Collections.Generic.List[object]]::new(); $snapshots.Add(@($app,$server,$updater))
 $module = Set-SimulatedRuntime $snapshots
 $result = Stop-CodexInstance 4 -GraceSeconds 0
@@ -187,8 +265,9 @@ $module = Get-Module CodexTrayManager.Core
 & $module {
     function script:Get-CodexProcessSnapshot { @() }
     function script:Test-Path { param($LiteralPath); return $true }
+    $script:LauncherExitCode = 9
     function script:Start-Process {
-        $p = [pscustomobject]@{ HasExited=$true; ExitCode=9 }
+        $p = [pscustomobject]@{ HasExited=$true; ExitCode=$script:LauncherExitCode }
         $p | Add-Member -MemberType ScriptMethod -Name Refresh -Value {}
         $p | Add-Member -MemberType ScriptMethod -Name Dispose -Value {}
         $p
@@ -197,6 +276,32 @@ $module = Get-Module CodexTrayManager.Core
 $threw = $false
 try { Start-CodexInstance 4 -TimeoutSeconds 1 | Out-Null } catch { $threw = $_.Exception.Message -match '退出码 9' }
 Assert-True $threw 'Failed launcher exit is reported rather than announcing startup'
+$transient = $app.PSObject.Copy(); $transient.ProcessId = 301
+$recycled = $app.PSObject.Copy(); $recycled.CreationDate = $app.CreationDate.AddSeconds(-1)
+foreach ($first in @($transient,$recycled,$unknownIdentity)) {
+    & $module {
+        param($First, $App)
+        $script:LauncherExitCode = 0
+        $script:StartupSnapshots = [Collections.Generic.Queue[object]]::new()
+        $script:StartupSnapshots.Enqueue(@())
+        $script:StartupSnapshots.Enqueue(@($First))
+        $script:StartupSnapshots.Enqueue(@($App))
+        $script:StartupSnapshots.Enqueue(@($App))
+        function script:Get-CodexProcessSnapshot { $script:StartupSnapshots.Dequeue() }
+        function script:Start-Sleep { param($Milliseconds) }
+    } $first $app
+    $result = Start-CodexInstance 4 -TimeoutSeconds 1
+    Assert-True ($result.Status -eq 'Started' -and (& $module { $script:StartupSnapshots.Count }) -eq 0) "Startup waits for the same verified process across two polls (first PID $($first.ProcessId), created $($first.CreationDate))"
+}
+& $module {
+    param($App)
+    $script:AliasApp = $App; $script:LaunchAttempts = 0
+    function script:Get-CodexProcessSnapshot { $script:AliasApp }
+    function script:Start-Process { $script:LaunchAttempts++; throw 'Duplicate launch' }
+} $aliasApp
+$alreadyRunning = @()
+try { foreach ($attempt in 1..2) { $alreadyRunning += (Start-CodexInstance 4 -TimeoutSeconds 1).Status } } catch { }
+Assert-True (($alreadyRunning -join ',') -eq 'AlreadyRunning,AlreadyRunning' -and (& $module { $script:LaunchAttempts }) -eq 0) 'Repeated requests do not launch a second copy of a normalized profile'
 Import-Module $modulePath -Force
 
 # Warm snapshots must not repeat WMI, and a recycled PID must fetch a new command line.

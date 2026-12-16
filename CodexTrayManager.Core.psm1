@@ -28,8 +28,27 @@ function Assert-CodexIntegerSetting {
     }
 }
 
+function Assert-CodexUniqueFields {
+    param([System.Text.Json.JsonElement]$Element)
+    if ($Element.ValueKind -eq 'Object') {
+        $seen = @{}
+        foreach ($property in $Element.EnumerateObject()) {
+            if ($seen.ContainsKey($property.Name)) { throw "manager.settings.json 中的字段重复：$($property.Name)" }
+            $seen[$property.Name] = $true
+            Assert-CodexUniqueFields $property.Value
+        }
+    } elseif ($Element.ValueKind -eq 'Array') {
+        foreach ($item in $Element.EnumerateArray()) { Assert-CodexUniqueFields $item }
+    }
+}
+
 function ConvertFrom-CodexManagerSettings {
     param([Parameter(Mandatory)][string]$Json)
+    # ConvertFrom-Json silently keeps the last duplicate. Inspect the original
+    # properties (including escaped names) before building the instance index.
+    $options = [System.Text.Json.JsonDocumentOptions]@{ AllowTrailingCommas=$true; CommentHandling='Skip' }
+    $document = [System.Text.Json.JsonDocument]::Parse($Json, $options)
+    try { Assert-CodexUniqueFields $document.RootElement } finally { $document.Dispose() }
     $settings = ConvertFrom-Json -InputObject $Json -NoEnumerate -ErrorAction Stop
     if ($settings -isnot [System.Management.Automation.PSCustomObject]) {
         throw 'manager.settings.json 的顶层必须是一个 JSON 对象。'
@@ -152,20 +171,24 @@ function New-CodexProcessIndex {
     param([AllowEmptyCollection()][object[]]$Processes = @())
     Initialize-CodexWindowApi
     $byId = @{}; $children = @{}; $profiles = @{}
+    $profileById = @{}; $unconfirmed = @{}
     foreach ($process in $Processes) {
         $byId[[int]$process.ProcessId] = $process
         $parentId = [int]$process.ParentProcessId
         if (-not $children.ContainsKey($parentId)) { $children[$parentId] = [Collections.Generic.List[object]]::new() }
         $children[$parentId].Add($process)
         if ($process.Name -ieq 'ChatGPT.exe') {
-            $profile = [CodexTrayManager.ProcessControl]::ProfilePath($process.CommandLine)
-            if (-not [string]::IsNullOrWhiteSpace($profile)) {
+            $profile = $null
+            if (-not [CodexTrayManager.ProcessControl]::TryGetProfilePath($process.CommandLine, [ref]$profile)) {
+                $unconfirmed[[int]$process.ProcessId] = $true
+            } elseif (-not [string]::IsNullOrWhiteSpace($profile)) {
+                $profileById[[int]$process.ProcessId] = $profile
                 if (-not $profiles.ContainsKey($profile)) { $profiles[$profile] = [Collections.Generic.List[object]]::new() }
                 $profiles[$profile].Add($process)
             }
         }
     }
-    [pscustomobject]@{ ById = $byId; Children = $children; ByProfile = $profiles }
+    [pscustomobject]@{ ById=$byId; Children=$children; ByProfile=$profiles; ProfileById=$profileById; Unconfirmed=$unconfirmed }
 }
 
 function Test-CodexProfileCommandLine {
@@ -208,10 +231,21 @@ function New-CodexTerminationPlan {
     foreach ($root in $roots) {
         $id = [int]$root.ProcessId; $selected[$id] = $root; $kind[$id] = 'Application'; $queue.Enqueue($root)
     }
+    # Re-walk live parent/child links. Independently restoring every descendant
+    # would bypass a newly discovered profile boundary on its parent.
+    $liveHistory = @{}
     foreach ($record in $Remembered) {
         $id = [int]$record.Process.ProcessId
-        if (-not $selected.ContainsKey($id) -and (Test-CodexSameProcess $record.Process $Index.ById[$id])) {
-            $selected[$id] = $Index.ById[$id]; $kind[$id] = $record.Kind; $queue.Enqueue($Index.ById[$id])
+        if (Test-CodexSameProcess $record.Process $Index.ById[$id]) { $liveHistory[$id] = $true }
+    }
+    foreach ($record in $Remembered) {
+        $id = [int]$record.Process.ProcessId
+        if (-not $selected.ContainsKey($id) -and $liveHistory.ContainsKey($id)) {
+            if ($liveHistory.ContainsKey([int]$record.Process.ParentProcessId)) { continue }
+            if ($Index.ProfileById.ContainsKey($id) -and $Index.ProfileById[$id] -ine $profileKey) { continue }
+            $selected[$id] = $Index.ById[$id]
+            $kind[$id] = if ($Index.Unconfirmed.ContainsKey($id)) { 'Unknown' } else { $record.Kind }
+            $queue.Enqueue($Index.ById[$id])
         } elseif (-not $Index.ById.ContainsKey($id) -and $script:LeasedIdentities.ContainsKey("${id}:$(Get-CodexIdentityTime $record.Process)")) {
             # A retained process handle prevents PID reuse until this operation finishes.
             # Traverse its children even if the parent exited between the two snapshots.
@@ -224,11 +258,14 @@ function New-CodexTerminationPlan {
             if ($null -eq $child) { continue }
             $id = [int]$child.ProcessId
             if ($selected.ContainsKey($id)) { continue }
+            # Another profile owns its entire subtree, even in emergency mode.
+            if ($Index.ProfileById.ContainsKey($id) -and $Index.ProfileById[$id] -ine $profileKey) { continue }
             $childTime = Get-CodexIdentityTime $child
             # A child older than the current parent belongs to a previous use of that PID.
             if ($parentTime -gt 0 -and $childTime -gt 0 -and $childTime -lt $parentTime) { continue }
             $selected[$id] = $child
-            $kind[$id] = if ($parentTime -gt 0 -and $childTime -ge $parentTime -and
+            $kind[$id] = if (-not $Index.Unconfirmed.ContainsKey($id) -and
+                $parentTime -gt 0 -and $childTime -ge $parentTime -and
                 $kind[[int]$parent.ProcessId] -eq 'Application' -and (Test-CodexAppChild $parent $child)) { 'Application' } else { 'Unknown' }
             $queue.Enqueue($child)
         }
@@ -331,15 +368,25 @@ function Start-CodexInstance {
     if ($before.RootProcessIds.Count -gt 0) { return [pscustomobject]@{ Number=$Number; Variant=$Variant; Status='AlreadyRunning' } }
     $launcher = Start-Process -FilePath 'powershell.exe' -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $target.Launcher) -WindowStyle Hidden -PassThru
     try {
-        $deadline = [datetime]::UtcNow.AddSeconds($TimeoutSeconds); $stable = 0
+        $deadline = [datetime]::UtcNow.AddSeconds($TimeoutSeconds); $previous = @{}
         do {
             Start-Sleep -Milliseconds 400
             $launcher.Refresh()
-            if ($launcher.HasExited -and $launcher.ExitCode -ne 0) { throw "Codex $Number ($Variant) 启动脚本失败，退出码 $($launcher.ExitCode)。" }
+            $launcherExited = $launcher.HasExited
+            if ($launcherExited -and $launcher.ExitCode -ne 0) { throw "Codex $Number ($Variant) 启动脚本失败，退出码 $($launcher.ExitCode)。" }
             $plan = New-CodexTerminationPlan -Processes (Get-CodexProcessSnapshot) -UserDataPath $target.UserDataPath
             $main = @($plan.RootProcesses | Where-Object { $_.CommandLine -notmatch '(?i)--type=' })
-            if ($main.Count -gt 0) { $stable++ } else { $stable = 0 }
-            if ($stable -ge 2 -and $launcher.HasExited) { return [pscustomobject]@{ Number=$Number; Variant=$Variant; Status='Started' } }
+            # A replacement or recycled PID is a new observation, not confirmation
+            # that the previous main process survived this poll.
+            $current = @{}
+            foreach ($process in $main) {
+                $id = [int]$process.ProcessId
+                if ($launcherExited -and (Test-CodexSameProcess $process $previous[$id])) {
+                    return [pscustomobject]@{ Number=$Number; Variant=$Variant; Status='Started' }
+                }
+                $current[$id] = $process
+            }
+            $previous = $current
         } while ([datetime]::UtcNow -lt $deadline)
         throw "Codex $Number ($Variant) 启动超时，未确认主进程稳定运行或启动脚本尚未完成；请刷新后检查。"
     } finally { $launcher.Dispose() }
@@ -417,7 +464,13 @@ function Stop-CodexInstance {
             if (-not $alive) { break }
             Start-Sleep -Milliseconds 100
         }
-        $current = New-CodexInstanceTerminationPlan -Processes (Get-CodexProcessSnapshot) -Definition $definition -Remember
+        $currentIndex = New-CodexProcessIndex -Processes @(Get-CodexProcessSnapshot)
+        $current = New-CodexInstanceTerminationPlan -Index $currentIndex -Definition $definition -Remember
+        # Keep absent leased identities for verification. A live process excluded
+        # by the refreshed profile boundary must leave the old target set too.
+        foreach ($id in @($tracked.Keys)) {
+            if ($currentIndex.ById.ContainsKey($id) -and $id -notin $current.AllProcessIds) { $tracked.Remove($id) }
+        }
         $targets = if ($IncludeUnconfirmedTasks) { $current.AllProcesses } else { $current.ApplicationProcesses }
         foreach ($process in $targets) { $tracked[[int]$process.ProcessId] = $process }
         if ($current.UnknownProcesses.Count -eq 0 -or $IncludeUnconfirmedTasks) {
