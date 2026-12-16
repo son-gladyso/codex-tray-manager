@@ -18,7 +18,32 @@ $sample = Get-Content -LiteralPath (Join-Path $root 'manager.settings.example.js
 $module = Get-Module CodexTrayManager.Core
 $parsed = & $module { param($Json) ConvertFrom-CodexManagerSettings $Json } $sample
 Assert-True ($parsed.Definitions.Count -eq 3 -and $parsed.Definitions[25].Variants.Count -eq 2) 'Sample retains all instances and both variants'
+Assert-True ($parsed.Settings.IconPath -ceq (ConvertFrom-Json -InputObject $sample).IconPath) 'Custom icon path is preserved'
+foreach ($kind in 'omitted','null','empty') {
+    $candidate = ConvertFrom-Json -InputObject $sample
+    switch ($kind) {
+        'omitted' { $candidate.PSObject.Properties.Remove('IconPath') }
+        'null' { $candidate.IconPath = $null }
+        'empty' { $candidate.IconPath = '' }
+    }
+    $json = ConvertTo-Json -InputObject $candidate -Depth 10
+    $icon = (& $module { param($Json) ConvertFrom-CodexManagerSettings $Json } $json).Settings.IconPath
+    Assert-True ($icon -is [string] -and $icon.Length -eq 0) "Optional icon uses the default without passing a null path to the tray ($kind)"
+}
+# JSON labels that look like timestamps are still user-supplied strings.
+foreach ($label in '2026-12-17T02:00:00Z','2026-12-17T10:00:00.123+08:00') {
+    $candidate = ConvertFrom-Json -InputObject $sample
+    $candidate.Instances = @($candidate.Instances[0])
+    $candidate.Instances[0].Name = $label
+    $json = ConvertTo-Json -InputObject $candidate -Depth 10
+    $value = (& $module { param($Json) ConvertFrom-CodexManagerSettings $Json } $json).Settings.Instances
+    Assert-True ($value -is [array] -and $value.Count -eq 1 -and $value[0].Name -is [string] -and
+        $value[0].Name -ceq $label) "Timestamp-shaped label stays a string in a one-item array ($label)"
+}
 $invalidSettings = @(
+    @('IconPath', { param($s) $s.IconPath = 42 }),
+    @('IconPath', { param($s) $s.IconPath = @('D:\fixture.ico') }),
+    @('IconPath', { param($s) $s.IconPath = 'D:\bad' + [char]10 + '.ico' }),
     @('PollIdleSeconds', { param($s) $s.PollIdleSeconds = '5' }),
     @('PollMenuSeconds', { param($s) $s.PollMenuSeconds = $true }),
     @('StartupTimeoutSeconds', { param($s) $s.StartupTimeoutSeconds = 0.5 }),

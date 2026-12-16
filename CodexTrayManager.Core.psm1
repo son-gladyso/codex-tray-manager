@@ -28,28 +28,45 @@ function Assert-CodexIntegerSetting {
     }
 }
 
-function Assert-CodexUniqueFields {
+function ConvertFrom-CodexSettingElement {
     param([System.Text.Json.JsonElement]$Element)
-    if ($Element.ValueKind -eq 'Object') {
-        $seen = @{}
-        foreach ($property in $Element.EnumerateObject()) {
-            if ($seen.ContainsKey($property.Name)) { throw "manager.settings.json 中的字段重复：$($property.Name)" }
-            $seen[$property.Name] = $true
-            Assert-CodexUniqueFields $property.Value
+    # Keep JSON strings as strings, including ISO timestamps. Check the original
+    # names (including escaped duplicates) before inserting any object field.
+    switch ($Element.ValueKind.ToString()) {
+        'Object' {
+            $fields = [ordered]@{}
+            foreach ($property in $Element.EnumerateObject()) {
+                if ($fields.Contains($property.Name)) { throw "manager.settings.json 中的字段重复：$($property.Name)" }
+                $fields[$property.Name] = ConvertFrom-CodexSettingElement $property.Value
+            }
+            return [pscustomobject]$fields
         }
-    } elseif ($Element.ValueKind -eq 'Array') {
-        foreach ($item in $Element.EnumerateArray()) { Assert-CodexUniqueFields $item }
+        'Array' {
+            $items = [Collections.Generic.List[object]]::new()
+            foreach ($item in $Element.EnumerateArray()) {
+                $items.Add((ConvertFrom-CodexSettingElement $item))
+            }
+            # PowerShell normally unrolls pipeline arrays, including singletons.
+            return ,($items.ToArray())
+        }
+        'String' { return $Element.GetString() }
+        'Number' {
+            [long]$integer = 0
+            if ($Element.TryGetInt64([ref]$integer)) { return $integer }
+            return $Element.GetDouble()
+        }
+        'True'  { return $true }
+        'False' { return $false }
+        'Null'  { return $null }
+        default { throw 'manager.settings.json 中包含无效的 JSON 值。' }
     }
 }
 
 function ConvertFrom-CodexManagerSettings {
     param([Parameter(Mandatory)][string]$Json)
-    # ConvertFrom-Json silently keeps the last duplicate. Inspect the original
-    # properties (including escaped names) before building the instance index.
     $options = [System.Text.Json.JsonDocumentOptions]@{ AllowTrailingCommas=$true; CommentHandling='Skip' }
     $document = [System.Text.Json.JsonDocument]::Parse($Json, $options)
-    try { Assert-CodexUniqueFields $document.RootElement } finally { $document.Dispose() }
-    $settings = ConvertFrom-Json -InputObject $Json -NoEnumerate -ErrorAction Stop
+    try { $settings = ConvertFrom-CodexSettingElement $document.RootElement } finally { $document.Dispose() }
     if ($settings -isnot [System.Management.Automation.PSCustomObject]) {
         throw 'manager.settings.json 的顶层必须是一个 JSON 对象。'
     }
@@ -57,6 +74,12 @@ function ConvertFrom-CodexManagerSettings {
     Assert-CodexIntegerSetting $settings PollIdleSeconds 2 60
     Assert-CodexIntegerSetting $settings PollMenuSeconds 1 10
     Assert-CodexIntegerSetting $settings StartupTimeoutSeconds 1 120
+    $icon = $settings.PSObject.Properties['IconPath']
+    if ($null -eq $icon -or $null -eq $icon.Value) {
+        $settings | Add-Member -NotePropertyName IconPath -NotePropertyValue '' -Force
+    } elseif ($icon.Value -isnot [string] -or $icon.Value -match '["\x00-\x1f]') {
+        throw 'manager.settings.json 中的 IconPath 必须是图标路径字符串，或留空使用系统图标。'
+    }
     if ($settings.Instances -isnot [array] -or $settings.Instances.Count -eq 0) {
         throw 'manager.settings.json 中的 Instances 必须是非空数组。'
     }
