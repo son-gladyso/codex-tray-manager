@@ -12,24 +12,100 @@ function Get-CodexManagerSettings {
     if (-not (Test-Path -LiteralPath $path)) {
         throw '缺少 manager.settings.json。请复制 manager.settings.example.json，并按本机路径修改。'
     }
-    $settings = Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-    if ($settings.SchemaVersion -ne 1 -or $settings.PollIdleSeconds -lt 2 -or $settings.PollIdleSeconds -gt 60 -or
-        $settings.PollMenuSeconds -lt 1 -or $settings.PollMenuSeconds -gt 10 -or
-        $settings.StartupTimeoutSeconds -lt 1 -or $settings.StartupTimeoutSeconds -gt 120) {
-        throw 'manager.settings.json 的版本或刷新/启动超时设置无效。'
+    $parsed = ConvertFrom-CodexManagerSettings (Get-Content -LiteralPath $path -Raw -ErrorAction Stop)
+    # Commit the validated settings and index together. Never cache a partial read.
+    $script:Definitions = $parsed.Definitions
+    $script:Settings = $parsed.Settings
+    return $script:Settings
+}
+
+function Assert-CodexIntegerSetting {
+    param($Object, [string]$Field, [int]$Minimum, [int]$Maximum)
+    $property = $Object.PSObject.Properties[$Field]
+    if ($null -eq $property -or ($property.Value -isnot [long] -and $property.Value -isnot [int]) -or
+        $property.Value -lt $Minimum -or $property.Value -gt $Maximum) {
+        throw "manager.settings.json 中的 $Field 必须是 $Minimum 至 $Maximum 之间的整数。"
+    }
+}
+
+function ConvertFrom-CodexSettingElement {
+    param([System.Text.Json.JsonElement]$Element)
+    # Keep JSON strings as strings, including ISO timestamps. Check the original
+    # names (including escaped duplicates) before inserting any object field.
+    switch ($Element.ValueKind.ToString()) {
+        'Object' {
+            $fields = [ordered]@{}
+            foreach ($property in $Element.EnumerateObject()) {
+                if ($fields.Contains($property.Name)) { throw "manager.settings.json 中的字段重复：$($property.Name)" }
+                $fields[$property.Name] = ConvertFrom-CodexSettingElement $property.Value
+            }
+            return [pscustomobject]$fields
+        }
+        'Array' {
+            $items = [Collections.Generic.List[object]]::new()
+            foreach ($item in $Element.EnumerateArray()) {
+                $items.Add((ConvertFrom-CodexSettingElement $item))
+            }
+            # PowerShell normally unrolls pipeline arrays, including singletons.
+            return ,($items.ToArray())
+        }
+        'String' { return $Element.GetString() }
+        'Number' {
+            [long]$integer = 0
+            if ($Element.TryGetInt64([ref]$integer)) { return $integer }
+            return $Element.GetDouble()
+        }
+        'True'  { return $true }
+        'False' { return $false }
+        'Null'  { return $null }
+        default { throw 'manager.settings.json 中包含无效的 JSON 值。' }
+    }
+}
+
+function ConvertFrom-CodexManagerSettings {
+    param([Parameter(Mandatory)][string]$Json)
+    $options = [System.Text.Json.JsonDocumentOptions]@{ AllowTrailingCommas=$true; CommentHandling='Skip' }
+    $document = [System.Text.Json.JsonDocument]::Parse($Json, $options)
+    try { $settings = ConvertFrom-CodexSettingElement $document.RootElement } finally { $document.Dispose() }
+    if ($settings -isnot [System.Management.Automation.PSCustomObject]) {
+        throw 'manager.settings.json 的顶层必须是一个 JSON 对象。'
+    }
+    Assert-CodexIntegerSetting $settings SchemaVersion 1 1
+    Assert-CodexIntegerSetting $settings PollIdleSeconds 2 60
+    Assert-CodexIntegerSetting $settings PollMenuSeconds 1 10
+    Assert-CodexIntegerSetting $settings StartupTimeoutSeconds 1 120
+    $icon = $settings.PSObject.Properties['IconPath']
+    if ($null -eq $icon -or $null -eq $icon.Value) {
+        $settings | Add-Member -NotePropertyName IconPath -NotePropertyValue '' -Force
+    } elseif ($icon.Value -isnot [string] -or $icon.Value -match '["\x00-\x1f]') {
+        throw 'manager.settings.json 中的 IconPath 必须是图标路径字符串，或留空使用系统图标。'
+    }
+    if ($settings.Instances -isnot [array] -or $settings.Instances.Count -eq 0) {
+        throw 'manager.settings.json 中的 Instances 必须是非空数组。'
     }
     $definitions = @{}; $profiles = @{}
     foreach ($definition in $settings.Instances) {
+        if ($definition -isnot [System.Management.Automation.PSCustomObject]) {
+            throw 'Instances 数组中的每一项必须是一个 JSON 对象。'
+        }
+        Assert-CodexIntegerSetting $definition Number 4 25
         $number = [int]$definition.Number
-        if ($number -lt 4 -or $number -gt 25 -or $definitions.ContainsKey($number) -or @($definition.Variants).Count -eq 0) {
-            throw 'manager.settings.json 的实例编号重复、越界或缺少版本。'
+        if ($definitions.ContainsKey($number)) { throw "实例编号 Number 重复：$number" }
+        if ($definition.Name -isnot [string] -or [string]::IsNullOrWhiteSpace($definition.Name)) {
+            throw "Codex $number 的 Name 必须是非空名称。"
+        }
+        if ($definition.Variants -isnot [array] -or $definition.Variants.Count -eq 0) {
+            throw "Codex $number 的 Variants 必须是非空数组。"
         }
         $names = @{}
         foreach ($variant in $definition.Variants) {
-            if ($variant.Name -notin @('Standard','UICanary') -or $names.ContainsKey($variant.Name)) { throw "Codex $number 的版本名称无效或重复。" }
+            if ($variant -isnot [System.Management.Automation.PSCustomObject] -or
+                $variant.Name -isnot [string] -or $variant.Name -notin @('Standard','UICanary') -or $names.ContainsKey($variant.Name)) { throw "Codex $number 的版本名称无效或重复。" }
             $names[$variant.Name] = $true
-            foreach ($value in @($variant.Launcher,$variant.UserDataPath)) {
-                if (-not [IO.Path]::IsPathFullyQualified($value) -or $value.Contains('"')) { throw "Codex $number 的路径必须是有效绝对路径。" }
+            foreach ($field in @('Launcher','UserDataPath')) {
+                $value = $variant.$field
+                if ($value -isnot [string] -or -not [IO.Path]::IsPathFullyQualified($value) -or
+                    $value -match '["\x00-\x1f]') { throw "Codex $number 的 $field 必须是有效绝对路径。" }
             }
             $profile = [IO.Path]::GetFullPath($variant.UserDataPath).TrimEnd('\')
             if ($profiles.ContainsKey($profile)) { throw "用户数据目录被重复分配：$profile" }
@@ -42,10 +118,7 @@ function Get-CodexManagerSettings {
         $definition | Add-Member -NotePropertyName UserDataPath -NotePropertyValue $standard.UserDataPath -Force
         $definitions[$number] = $definition
     }
-    if ($definitions.Count -eq 0) { throw 'manager.settings.json 至少需要配置一个实例。' }
-    $script:Definitions = $definitions
-    $script:Settings = $settings
-    return $script:Settings
+    return [pscustomobject]@{ Settings=$settings; Definitions=$definitions }
 }
 
 function Get-CodexInstanceDefinition {
@@ -121,20 +194,24 @@ function New-CodexProcessIndex {
     param([AllowEmptyCollection()][object[]]$Processes = @())
     Initialize-CodexWindowApi
     $byId = @{}; $children = @{}; $profiles = @{}
+    $profileById = @{}; $unconfirmed = @{}
     foreach ($process in $Processes) {
         $byId[[int]$process.ProcessId] = $process
         $parentId = [int]$process.ParentProcessId
         if (-not $children.ContainsKey($parentId)) { $children[$parentId] = [Collections.Generic.List[object]]::new() }
         $children[$parentId].Add($process)
         if ($process.Name -ieq 'ChatGPT.exe') {
-            $profile = [CodexTrayManager.ProcessControl]::ProfilePath($process.CommandLine)
-            if (-not [string]::IsNullOrWhiteSpace($profile)) {
+            $profile = $null
+            if (-not [CodexTrayManager.ProcessControl]::TryGetProfilePath($process.CommandLine, [ref]$profile)) {
+                $unconfirmed[[int]$process.ProcessId] = $true
+            } elseif (-not [string]::IsNullOrWhiteSpace($profile)) {
+                $profileById[[int]$process.ProcessId] = $profile
                 if (-not $profiles.ContainsKey($profile)) { $profiles[$profile] = [Collections.Generic.List[object]]::new() }
                 $profiles[$profile].Add($process)
             }
         }
     }
-    [pscustomobject]@{ ById = $byId; Children = $children; ByProfile = $profiles }
+    [pscustomobject]@{ ById=$byId; Children=$children; ByProfile=$profiles; ProfileById=$profileById; Unconfirmed=$unconfirmed }
 }
 
 function Test-CodexProfileCommandLine {
@@ -177,10 +254,21 @@ function New-CodexTerminationPlan {
     foreach ($root in $roots) {
         $id = [int]$root.ProcessId; $selected[$id] = $root; $kind[$id] = 'Application'; $queue.Enqueue($root)
     }
+    # Re-walk live parent/child links. Independently restoring every descendant
+    # would bypass a newly discovered profile boundary on its parent.
+    $liveHistory = @{}
     foreach ($record in $Remembered) {
         $id = [int]$record.Process.ProcessId
-        if (-not $selected.ContainsKey($id) -and (Test-CodexSameProcess $record.Process $Index.ById[$id])) {
-            $selected[$id] = $Index.ById[$id]; $kind[$id] = $record.Kind; $queue.Enqueue($Index.ById[$id])
+        if (Test-CodexSameProcess $record.Process $Index.ById[$id]) { $liveHistory[$id] = $true }
+    }
+    foreach ($record in $Remembered) {
+        $id = [int]$record.Process.ProcessId
+        if (-not $selected.ContainsKey($id) -and $liveHistory.ContainsKey($id)) {
+            if ($liveHistory.ContainsKey([int]$record.Process.ParentProcessId)) { continue }
+            if ($Index.ProfileById.ContainsKey($id) -and $Index.ProfileById[$id] -ine $profileKey) { continue }
+            $selected[$id] = $Index.ById[$id]
+            $kind[$id] = if ($Index.Unconfirmed.ContainsKey($id)) { 'Unknown' } else { $record.Kind }
+            $queue.Enqueue($Index.ById[$id])
         } elseif (-not $Index.ById.ContainsKey($id) -and $script:LeasedIdentities.ContainsKey("${id}:$(Get-CodexIdentityTime $record.Process)")) {
             # A retained process handle prevents PID reuse until this operation finishes.
             # Traverse its children even if the parent exited between the two snapshots.
@@ -193,11 +281,14 @@ function New-CodexTerminationPlan {
             if ($null -eq $child) { continue }
             $id = [int]$child.ProcessId
             if ($selected.ContainsKey($id)) { continue }
+            # Another profile owns its entire subtree, even in emergency mode.
+            if ($Index.ProfileById.ContainsKey($id) -and $Index.ProfileById[$id] -ine $profileKey) { continue }
             $childTime = Get-CodexIdentityTime $child
             # A child older than the current parent belongs to a previous use of that PID.
             if ($parentTime -gt 0 -and $childTime -gt 0 -and $childTime -lt $parentTime) { continue }
             $selected[$id] = $child
-            $kind[$id] = if ($parentTime -gt 0 -and $childTime -ge $parentTime -and
+            $kind[$id] = if (-not $Index.Unconfirmed.ContainsKey($id) -and
+                $parentTime -gt 0 -and $childTime -ge $parentTime -and
                 $kind[[int]$parent.ProcessId] -eq 'Application' -and (Test-CodexAppChild $parent $child)) { 'Application' } else { 'Unknown' }
             $queue.Enqueue($child)
         }
@@ -300,15 +391,25 @@ function Start-CodexInstance {
     if ($before.RootProcessIds.Count -gt 0) { return [pscustomobject]@{ Number=$Number; Variant=$Variant; Status='AlreadyRunning' } }
     $launcher = Start-Process -FilePath 'powershell.exe' -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $target.Launcher) -WindowStyle Hidden -PassThru
     try {
-        $deadline = [datetime]::UtcNow.AddSeconds($TimeoutSeconds); $stable = 0
+        $deadline = [datetime]::UtcNow.AddSeconds($TimeoutSeconds); $previous = @{}
         do {
             Start-Sleep -Milliseconds 400
             $launcher.Refresh()
-            if ($launcher.HasExited -and $launcher.ExitCode -ne 0) { throw "Codex $Number ($Variant) 启动脚本失败，退出码 $($launcher.ExitCode)。" }
+            $launcherExited = $launcher.HasExited
+            if ($launcherExited -and $launcher.ExitCode -ne 0) { throw "Codex $Number ($Variant) 启动脚本失败，退出码 $($launcher.ExitCode)。" }
             $plan = New-CodexTerminationPlan -Processes (Get-CodexProcessSnapshot) -UserDataPath $target.UserDataPath
             $main = @($plan.RootProcesses | Where-Object { $_.CommandLine -notmatch '(?i)--type=' })
-            if ($main.Count -gt 0) { $stable++ } else { $stable = 0 }
-            if ($stable -ge 2 -and $launcher.HasExited) { return [pscustomobject]@{ Number=$Number; Variant=$Variant; Status='Started' } }
+            # A replacement or recycled PID is a new observation, not confirmation
+            # that the previous main process survived this poll.
+            $current = @{}
+            foreach ($process in $main) {
+                $id = [int]$process.ProcessId
+                if ($launcherExited -and (Test-CodexSameProcess $process $previous[$id])) {
+                    return [pscustomobject]@{ Number=$Number; Variant=$Variant; Status='Started' }
+                }
+                $current[$id] = $process
+            }
+            $previous = $current
         } while ([datetime]::UtcNow -lt $deadline)
         throw "Codex $Number ($Variant) 启动超时，未确认主进程稳定运行或启动脚本尚未完成；请刷新后检查。"
     } finally { $launcher.Dispose() }
@@ -386,7 +487,13 @@ function Stop-CodexInstance {
             if (-not $alive) { break }
             Start-Sleep -Milliseconds 100
         }
-        $current = New-CodexInstanceTerminationPlan -Processes (Get-CodexProcessSnapshot) -Definition $definition -Remember
+        $currentIndex = New-CodexProcessIndex -Processes @(Get-CodexProcessSnapshot)
+        $current = New-CodexInstanceTerminationPlan -Index $currentIndex -Definition $definition -Remember
+        # Keep absent leased identities for verification. A live process excluded
+        # by the refreshed profile boundary must leave the old target set too.
+        foreach ($id in @($tracked.Keys)) {
+            if ($currentIndex.ById.ContainsKey($id) -and $id -notin $current.AllProcessIds) { $tracked.Remove($id) }
+        }
         $targets = if ($IncludeUnconfirmedTasks) { $current.AllProcesses } else { $current.ApplicationProcesses }
         foreach ($process in $targets) { $tracked[[int]$process.ProcessId] = $process }
         if ($current.UnknownProcesses.Count -eq 0 -or $IncludeUnconfirmedTasks) {

@@ -113,6 +113,10 @@ pwsh -NoProfile -File .\CodexTrayManager.ps1 -ValidateOnly
 ## 配置与诊断
 
 复制 `manager.settings.example.json` 为 `manager.settings.json`，再填写实例目录、各版本启动脚本/用户数据目录、图标及刷新和启动超时。默认本机配置路径已被 Git 忽略；提交前仍需检查暂存区，避免已跟踪、强制添加或另存的私人配置被公开。至少配置一个实例；修改后重新启动管理器生效。配置会检查编号、版本、绝对路径和目录重复。
+
+可选的 `IconPath` 用于指定自定义图标文件。省略、设为 `null` 或空字符串时使用系统图标。文件缺失或无法读取时也会使用系统图标。
+
+请将 Instances 和每个实例的 Variants 写成非空数组，即使只有一项。实例名称不能为空，编号须为 4 到 25 的整数。刷新间隔 PollIdleSeconds 为 2 到 60 秒，PollMenuSeconds 为 1 到 10 秒，启动超时 StartupTimeoutSeconds 为 1 到 120 秒。以上数字和 SchemaVersion 都用 JSON 整数，不能带引号。自检会提示问题字段，避免小数编号被四舍五入后指向其他实例。
 启动脚本、应用归档、登录、Codex 配置与工作区均不由管理器修改。
 
 “打开诊断日志”进入 `logs`。`manager.jsonl` 保存操作结果、错误和耗时，超过 2 MB 滚动为

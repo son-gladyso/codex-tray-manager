@@ -270,7 +270,16 @@ try {
 
     $script:notifyIcon = [Windows.Forms.NotifyIcon]::new()
     $iconPath = $settings.IconPath
-    $script:managerIcon = if (Test-Path -LiteralPath $iconPath) { [Drawing.Icon]::new($iconPath) } else { [Drawing.SystemIcons]::Application }
+    $script:managerIcon = [Drawing.SystemIcons]::Application
+    if (-not [string]::IsNullOrWhiteSpace($iconPath)) {
+        try {
+            if (Test-Path -LiteralPath $iconPath -PathType Leaf) {
+                $script:managerIcon = [Drawing.Icon]::new($iconPath)
+            }
+        } catch {
+            Write-ManagerLog 'IconLoadFailed' '无法读取自定义图标，已改用系统图标。'
+        }
+    }
     $script:notifyIcon.Icon = $script:managerIcon
     $script:notifyIcon.ContextMenuStrip = $script:menu
     $script:notifyIcon.Text = 'Codex 管理器'
