@@ -13,6 +13,36 @@ function Assert-True([bool]$Condition, [string]$Name) {
 function Assert-Set($Actual, $Expected, [string]$Name) {
     Assert-True ((@($Actual | Sort-Object) -join ',') -eq (@($Expected | Sort-Object) -join ',')) $Name
 }
+# Parse independent copies of the sample, never the user's local settings.
+$sample = Get-Content -LiteralPath (Join-Path $root 'manager.settings.example.json') -Raw
+$module = Get-Module CodexTrayManager.Core
+$parsed = & $module { param($Json) ConvertFrom-CodexManagerSettings $Json } $sample
+Assert-True ($parsed.Definitions.Count -eq 3 -and $parsed.Definitions[25].Variants.Count -eq 2) 'Sample retains all instances and both variants'
+$invalidSettings = @(
+    @('PollIdleSeconds', { param($s) $s.PollIdleSeconds = '5' }),
+    @('PollMenuSeconds', { param($s) $s.PollMenuSeconds = $true }),
+    @('StartupTimeoutSeconds', { param($s) $s.StartupTimeoutSeconds = 0.5 }),
+    @('SchemaVersion', { param($s) $s.SchemaVersion = '1' }),
+    @('Instances', { param($s) $s.Instances = $s.Instances[0] }),
+    @('Number', { param($s) $s.Instances[0].Number = 4.4 }),
+    @('Number', { param($s) $s.Instances[0].Number = '4' }),
+    @('Name', { param($s) $s.Instances[0].Name = '   ' }),
+    @('Variants', { param($s) $s.Instances[0].Variants = $s.Instances[0].Variants[0] }),
+    @('Launcher', { param($s) $s.Instances[0].Variants[0].Launcher = "D:\bad" + [char]10 + '.ps1' }),
+    @('UserDataPath', { param($s) $s.Instances[0].Variants[0].UserDataPath = @('D:\user') }),
+    @('重复分配', { param($s) $s.Instances[1].Variants[0].UserDataPath = 'd:/CODEX4/temp/../codex-desktop-userdata/' })
+)
+foreach ($case in $invalidSettings) {
+    $candidate = ConvertFrom-Json -InputObject $sample
+    & $case[1] $candidate
+    $json = ConvertTo-Json -InputObject $candidate -Depth 10
+    $reason = ''
+    try { [void](& $module { param($Json) ConvertFrom-CodexManagerSettings $Json } $json) }
+    catch { $reason = $_.Exception.Message }
+    Assert-True ($reason -match $case[0]) "Reject invalid configuration with field-specific message ($($case[0]))"
+}
+Assert-True (& $module { $null -eq $script:Settings -and $script:Definitions.Count -eq 0 }) 'Validation never changes live settings'
+
 function New-Fixture([int]$Id, [int]$Parent, [string]$Name, [string]$Command, [int]$Second = 1, [string]$Path = '') {
     if (-not $Path) { $Path = if ($Name -eq 'ChatGPT.exe') { 'D:\test-app\ChatGPT.exe' } else { "D:\test-core\$Name" } }
     [pscustomobject]@{ ProcessId=$Id; ParentProcessId=$Parent; Name=$Name; CommandLine=$Command; CreationDate=([datetime]'2026-09-08T02:00:00Z').AddSeconds($Second); ExecutablePath=$Path }

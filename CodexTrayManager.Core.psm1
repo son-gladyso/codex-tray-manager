@@ -12,24 +12,58 @@ function Get-CodexManagerSettings {
     if (-not (Test-Path -LiteralPath $path)) {
         throw '缺少 manager.settings.json。请复制 manager.settings.example.json，并按本机路径修改。'
     }
-    $settings = Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-    if ($settings.SchemaVersion -ne 1 -or $settings.PollIdleSeconds -lt 2 -or $settings.PollIdleSeconds -gt 60 -or
-        $settings.PollMenuSeconds -lt 1 -or $settings.PollMenuSeconds -gt 10 -or
-        $settings.StartupTimeoutSeconds -lt 1 -or $settings.StartupTimeoutSeconds -gt 120) {
-        throw 'manager.settings.json 的版本或刷新/启动超时设置无效。'
+    $parsed = ConvertFrom-CodexManagerSettings (Get-Content -LiteralPath $path -Raw -ErrorAction Stop)
+    # Commit the validated settings and index together. Never cache a partial read.
+    $script:Definitions = $parsed.Definitions
+    $script:Settings = $parsed.Settings
+    return $script:Settings
+}
+
+function Assert-CodexIntegerSetting {
+    param($Object, [string]$Field, [int]$Minimum, [int]$Maximum)
+    $property = $Object.PSObject.Properties[$Field]
+    if ($null -eq $property -or ($property.Value -isnot [long] -and $property.Value -isnot [int]) -or
+        $property.Value -lt $Minimum -or $property.Value -gt $Maximum) {
+        throw "manager.settings.json 中的 $Field 必须是 $Minimum 至 $Maximum 之间的整数。"
+    }
+}
+
+function ConvertFrom-CodexManagerSettings {
+    param([Parameter(Mandatory)][string]$Json)
+    $settings = ConvertFrom-Json -InputObject $Json -NoEnumerate -ErrorAction Stop
+    if ($settings -isnot [System.Management.Automation.PSCustomObject]) {
+        throw 'manager.settings.json 的顶层必须是一个 JSON 对象。'
+    }
+    Assert-CodexIntegerSetting $settings SchemaVersion 1 1
+    Assert-CodexIntegerSetting $settings PollIdleSeconds 2 60
+    Assert-CodexIntegerSetting $settings PollMenuSeconds 1 10
+    Assert-CodexIntegerSetting $settings StartupTimeoutSeconds 1 120
+    if ($settings.Instances -isnot [array] -or $settings.Instances.Count -eq 0) {
+        throw 'manager.settings.json 中的 Instances 必须是非空数组。'
     }
     $definitions = @{}; $profiles = @{}
     foreach ($definition in $settings.Instances) {
+        if ($definition -isnot [System.Management.Automation.PSCustomObject]) {
+            throw 'Instances 数组中的每一项必须是一个 JSON 对象。'
+        }
+        Assert-CodexIntegerSetting $definition Number 4 25
         $number = [int]$definition.Number
-        if ($number -lt 4 -or $number -gt 25 -or $definitions.ContainsKey($number) -or @($definition.Variants).Count -eq 0) {
-            throw 'manager.settings.json 的实例编号重复、越界或缺少版本。'
+        if ($definitions.ContainsKey($number)) { throw "实例编号 Number 重复：$number" }
+        if ($definition.Name -isnot [string] -or [string]::IsNullOrWhiteSpace($definition.Name)) {
+            throw "Codex $number 的 Name 必须是非空名称。"
+        }
+        if ($definition.Variants -isnot [array] -or $definition.Variants.Count -eq 0) {
+            throw "Codex $number 的 Variants 必须是非空数组。"
         }
         $names = @{}
         foreach ($variant in $definition.Variants) {
-            if ($variant.Name -notin @('Standard','UICanary') -or $names.ContainsKey($variant.Name)) { throw "Codex $number 的版本名称无效或重复。" }
+            if ($variant -isnot [System.Management.Automation.PSCustomObject] -or
+                $variant.Name -isnot [string] -or $variant.Name -notin @('Standard','UICanary') -or $names.ContainsKey($variant.Name)) { throw "Codex $number 的版本名称无效或重复。" }
             $names[$variant.Name] = $true
-            foreach ($value in @($variant.Launcher,$variant.UserDataPath)) {
-                if (-not [IO.Path]::IsPathFullyQualified($value) -or $value.Contains('"')) { throw "Codex $number 的路径必须是有效绝对路径。" }
+            foreach ($field in @('Launcher','UserDataPath')) {
+                $value = $variant.$field
+                if ($value -isnot [string] -or -not [IO.Path]::IsPathFullyQualified($value) -or
+                    $value -match '["\x00-\x1f]') { throw "Codex $number 的 $field 必须是有效绝对路径。" }
             }
             $profile = [IO.Path]::GetFullPath($variant.UserDataPath).TrimEnd('\')
             if ($profiles.ContainsKey($profile)) { throw "用户数据目录被重复分配：$profile" }
@@ -42,10 +76,7 @@ function Get-CodexManagerSettings {
         $definition | Add-Member -NotePropertyName UserDataPath -NotePropertyValue $standard.UserDataPath -Force
         $definitions[$number] = $definition
     }
-    if ($definitions.Count -eq 0) { throw 'manager.settings.json 至少需要配置一个实例。' }
-    $script:Definitions = $definitions
-    $script:Settings = $settings
-    return $script:Settings
+    return [pscustomobject]@{ Settings=$settings; Definitions=$definitions }
 }
 
 function Get-CodexInstanceDefinition {
